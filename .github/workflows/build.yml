@@ -1,0 +1,92 @@
+name: build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch sources
+        id: src
+        env:
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          SRC_KEY: ${{ secrets.SRC_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$SRC_KEY" > "$RUNNER_TEMP/k"
+          GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/k -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone -q --depth 1 "git@github.com:$SRC_REPO.git" src >/dev/null 2>&1
+          rm -f "$RUNNER_TEMP/k"
+          echo "up=$(cat src/UPSTREAM)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Telegram-iOS
+          ref: ${{ steps.src.outputs.up }}
+          path: up
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-${{ steps.src.outputs.up }}-${{ github.run_id }}
+          restore-keys: |
+            bazel-${{ steps.src.outputs.up }}-
+            bazel-
+
+      - name: Build
+        id: build
+        timeout-minutes: 320
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          start=$(date +%s)
+          if bash src/tools/ci.sh "$GITHUB_WORKSPACE/up" "$RUNNER_TEMP/out" > "$RUNNER_TEMP/build.log" 2>&1; then r=ok; else r=fail; fi
+          echo "$r $(( ($(date +%s) - start) / 60 )) min"
+          [ "$r" = ok ]
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/telegram-bazel-cache
+          key: bazel-${{ steps.src.outputs.up }}-${{ github.run_id }}
+
+      - name: Publish
+        if: always()
+        env:
+          IPA_KEY: ${{ secrets.IPA_KEY }}
+          OUTCOME: ${{ steps.build.outcome }}
+          N: ${{ github.run_number }}
+        run: |
+          ossl="$(brew --prefix openssl@3 2>/dev/null || true)/bin/openssl"
+          [ -x "$ossl" ] || ossl=openssl
+          enc() { "$ossl" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:IPA_KEY -in "$1" -out "$2"; }
+          mkdir -p rel
+          touch "$RUNNER_TEMP/build.log"
+          enc "$RUNNER_TEMP/build.log" rel/log.bin
+          if [ "$OUTCOME" = success ] && [ -f "$RUNNER_TEMP/out/app.ipa" ]; then
+            tag="b$N"
+            enc "$RUNNER_TEMP/out/app.ipa" rel/app.bin
+          else
+            tag="f$N"
+          fi
+          gh release create "$tag" rel/* --repo "$GITHUB_REPOSITORY" --title "$tag" --notes "-"
+          for p in b f; do
+            gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' \
+              | grep "^$p[0-9]" | tail -n +4 | while read -r t; do
+                gh release delete "$t" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              done
+          done
